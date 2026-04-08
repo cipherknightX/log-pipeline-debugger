@@ -3,10 +3,8 @@ title: Log Pipeline Debugger
 colorFrom: green
 colorTo: blue
 sdk: docker
-pinned: false
 app_port: 7860
 ---
-
 # LogPipelineEnv: The Distributed Log Pipeline Debugger
 
 LogPipelineEnv is a high-fidelity OpenEnv simulation that challenges LLM agents to act as Site Reliability Engineers (SRE). The environment focuses on a common production pain point: fixing broken log parsing pipelines in distributed systems.
