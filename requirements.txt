@@ -1,0 +1,7 @@
+# Log-Pipeline-Debugger — Python 3.12 dependencies
+# ─────────────────────────────────────────────────
+openenv-core
+pydantic>=2.0
+openai
+fastapi
+uvicorn

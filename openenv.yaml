@@ -1,0 +1,44 @@
+# OpenEnv Metadata Specification
+# ----------------------------------------------------------
+
+name: Log-Pipeline-Debugger
+
+description: 
+  An RL-style environment where an AI agent iteratively debugs broken
+  Python log parsers. Each episode presents raw, unstructured log lines
+  and a brokenparser the agent must submit corrected parser code until
+  every log line is parsed perfectly against a hidden ground truth.
+
+version: "1.0.0"
+
+python_version: "3.12"
+
+# Task difficulty tiers
+difficulties:
+  - easy
+  - medium
+  - hard
+
+# Observation / Action space summary
+observation_space:
+  type: structured
+  fields:
+    - step_count: int
+    - current_error_traceback: Optional[str]
+    - raw_logs_sample: List[str]
+    - current_parser_code: str
+
+action_space:
+  type: structured
+  fields:
+    - action_type: Literal["update_parser", "noop"]
+    - new_parser_code: str
+
+# Reward contract
+reward:
+  range: [-1.0, 1.0]
+  perfect_score: 1.0
+  noop_penalty: -0.05
+
+# Baseline scores
+baseline_scores: {}
