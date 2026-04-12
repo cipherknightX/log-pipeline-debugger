@@ -136,16 +136,16 @@ class Reward(BaseModel):
 
     value: float = Field(
         ...,
-        ge=-1.0,
-        le=1.0,
+        gt=0.0,
+        lt=1.0,
         description=(
-            "A continuous reward score strictly in the range [-1.0, 1.0]. "
+            "A continuous reward score strictly in the open interval (0, 1). "
+            "Specifically mapped to (0.05, 0.95) by the soft-scoring formula: "
+            "reward = 0.05 + 0.9 * raw_score, where raw_score is the accuracy [0, 1]. "
             "Positive values indicate correct or improving parser behaviour. "
-            "1.0 means all logs were parsed perfectly against the ground truth. "
-            "0.0 means no logs matched or the parser produced no output. "
-            "-1.0 is the worst-case penalty (e.g., catastrophic failure or "
-            "infinite-loop guard triggered). 'noop' actions yield a small negative "
-            "penalty (e.g., -0.05) to encourage efficiency."
+            "~0.95 means all logs were parsed perfectly against the ground truth. "
+            "~0.05 means no logs matched or the parser produced no output. "
+            "'noop' actions yield 0.059 (soft-mapped from 0.01 raw penalty)."
         ),
     )
 
@@ -153,7 +153,7 @@ class Reward(BaseModel):
         ...,
         description=(
             "True when the episode should terminate after this step. "
-            "Termination occurs when: (a) the agent achieves a perfect score (value == 1.0), "
+            "Termination occurs when: (a) the agent achieves a perfect score (reward >= 0.95), "
             "(b) the maximum step budget is exhausted, or (c) an unrecoverable environment "
             "error is encountered. The caller must invoke env.reset() before the next episode."
         ),

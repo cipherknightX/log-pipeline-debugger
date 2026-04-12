@@ -424,8 +424,8 @@ class LogPipelineEnv:
         # R_final = 0.05 + (0.9 × R_raw)  →  strictly in (0.05, 0.95)
         soft = _soft_score(raw_score)
 
-        # Convert to the reward space expected by Reward model [-1, 1]:
-        # We store soft directly as the value — it already satisfies ge=-1 le=1.
+        # Convert to the reward space expected by Reward model (0, 1):
+        # We store soft directly as the value — it already satisfies gt=0 lt=1.
         # Validators reading the /step JSON response see a float in (0.05, 0.95).
         reward_value = soft  # ∈ (0.05, 0.95)
 
