@@ -218,32 +218,33 @@ tests = [
     ("models.py: Action valid",              test_action_valid),
     ("models.py: Reward clamped at 1.0",     test_reward_clamped),
     ("models.py: Reward rejects >1.0",       test_reward_rejects_out_of_range),
-    ("grader.py: perfect → 1.0",             test_grader_perfect),
-    ("grader.py: None input → 0.0",          test_grader_none_is_zero),
+    ("grader.py: perfect -> 1.0",             test_grader_perfect),
+    ("grader.py: None input -> 0.0",          test_grader_none_is_zero),
     ("grader.py: partial credit",            test_grader_partial),
 ]
 
-print(f"\n{'='*65}")
-print(f"  Integration Test Suite — Distributed Log Pipeline Debugger")
-print(f"{'='*65}\n")
+if __name__ == "__main__":
+    print(f"\n{'='*65}")
+    print(f"  Integration Test Suite - Distributed Log Pipeline Debugger")
+    print(f"{'='*65}\n")
 
-failures = []
-for name, fn in tests:
-    ok = check(name, fn)
-    status, _, tb = results[-1]
-    print(f"  {status}  {name}")
-    if not ok:
-        failures.append((name, tb))
+    failures = []
+    for name, fn in tests:
+        ok = check(name, fn)
+        status, _, tb = results[-1]
+        print(f"  {status}  {name}")
+        if not ok:
+            failures.append((name, tb))
 
-print(f"\n{'='*65}")
-passed = sum(1 for s, _, _ in results if s == PASS)
-total  = len(results)
-print(f"  Result: {passed}/{total} tests passed")
-if failures:
-    print(f"\n  FAILURES:")
-    for name, tb in failures:
-        print(f"\n  ── {name} ──")
-        for line in tb.strip().splitlines():
-            print(f"     {line}")
-print(f"{'='*65}\n")
-sys.exit(0 if not failures else 1)
+    print(f"\n{'='*65}")
+    passed = sum(1 for s, _, _ in results if s == PASS)
+    total  = len(results)
+    print(f"  Result: {passed}/{total} tests passed")
+    if failures:
+        print(f"\n  FAILURES:")
+        for name, tb in failures:
+            print(f"\n  ── {name} ──")
+            for line in tb.strip().splitlines():
+                print(f"     {line}")
+    print(f"{'='*65}\n")
+    sys.exit(0 if not failures else 1)

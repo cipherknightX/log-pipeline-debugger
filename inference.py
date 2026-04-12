@@ -393,9 +393,11 @@ def run_agent(
         print(f"{'='*60}\n")
 
     # OpenEnv: log episode end
-    final_score = max(0.0, min(1.0, final_reward))
+    # Apply soft mapping so score is strictly in (0.05, 0.95) — never 0.0 or 1.0
+    raw_clamped = max(0.0, min(1.0, final_reward))
+    final_score = round(0.05 + 0.9 * raw_clamped, 6)
     log_end(
-        success=final_score == 1.0,
+        success=final_score >= 0.95,
         steps=total_steps,
         score=final_score,
         rewards=step_rewards,
@@ -418,7 +420,7 @@ if __name__ == "__main__":
         "--difficulty",
         choices=["easy", "medium", "hard"],
         default=None,
-        help="Task difficulty level (default: random).",
+        help="Task difficulty level (default: runs all three).",
     )
     parser.add_argument(
         "--quiet",
@@ -427,4 +429,11 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    run_agent(difficulty=args.difficulty, verbose=not args.quiet)
+    # If a specific difficulty is given, run just that one.
+    # Otherwise run all 3 tasks so the validator sees 3 [START]..[END] blocks.
+    difficulties = (
+        [args.difficulty] if args.difficulty else ["easy", "medium", "hard"]
+    )
+
+    for diff in difficulties:
+        run_agent(difficulty=diff, verbose=not args.quiet)

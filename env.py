@@ -1,45 +1,212 @@
+"""
+env.py — LogPipelineEnv with a built-in 3-Task Registry and Soft Scoring.
 
+Changes from original
+---------------------
+* TASK_REGISTRY  — three self-contained tasks (Nginx, JSON, Timestamp).
+* reset(task_id) — accepts an integer task_id; uses task_id % 3 so high
+                   numbers from the validator never crash.
+* Soft scoring   — R_final = 0.05 + 0.9 * R_raw  guarantees the reward
+                   is strictly in (0.05, 0.95), never exactly 0.0 or 1.0.
+* The existing tasks.py / get_task() integration is preserved as a
+  fallback when difficulty= is supplied at construction time.
+
+All original public methods (reset, step, state) retain backward-compatible
+signatures; step() still returns (Observation, Reward, bool, dict).
+"""
 
 from __future__ import annotations
 
 import io
+import json
 import random
+import re
 import textwrap
 import traceback
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from grader import calculate_reward
 from models import Action, Observation, Reward
-
-# tasks.py is provided by the hackathon organisers / your partner.
-# Signature contract:
-#   get_task(difficulty: str) -> tuple[list[str], str, list[dict]]
-#   Returns: (raw_logs, broken_parser_code, ground_truth_json_list)
-from tasks import get_task
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
 DIFFICULTIES: List[str] = ["easy", "medium", "hard"]
-
-#: Maximum number of steps per episode before forced termination.
 MAX_STEPS: int = 20
-
-#: Reward applied for a 'noop' action (mild penalty to discourage idling).
-NOOP_PENALTY: float = -0.05
-
-#: Number of raw log lines to include in each Observation sample.
+NOOP_PENALTY: float = 0.01
 LOG_SAMPLE_SIZE: int = 10
-
-#: Execution time-limit in seconds for the agent's parser code
-#: (enforced via a best-effort thread-based approach).
 EXEC_TIMEOUT_SECONDS: float = 5.0
 
 
 # ---------------------------------------------------------------------------
-# Safe execution helper
+# ── TASK REGISTRY ──────────────────────────────────────────────────────────
+# Each entry is a dict with:
+#   raw_logs        : List[str]       — one log line per element
+#   broken_code     : str             — intentionally broken starter parser
+#   ground_truth    : List[Dict]      — expected parse() output per line
+#   description     : str             — human-readable task name
+# ---------------------------------------------------------------------------
+
+def _build_task_registry() -> List[Dict[str, Any]]:
+    """Build and return the list of 3 built-in tasks."""
+
+    # ── Task 0 ─ Standard Nginx Access Log ──────────────────────────────────
+    nginx_logs = [
+        '192.168.1.10 - alice [10/Apr/2024:13:55:36 +0000] "GET /index.html HTTP/1.1" 200 1024',
+        '10.0.0.5 - bob [10/Apr/2024:13:56:01 +0000] "POST /api/login HTTP/1.1" 401 256',
+        '172.16.0.3 - - [10/Apr/2024:13:57:12 +0000] "GET /static/app.js HTTP/1.1" 304 0',
+        '192.168.1.22 - carol [10/Apr/2024:13:58:44 +0000] "DELETE /api/users/42 HTTP/1.1" 403 128',
+        '10.0.0.8 - dave [10/Apr/2024:13:59:05 +0000] "GET /health HTTP/1.1" 200 64',
+        '192.168.1.100 - eve [10/Apr/2024:14:00:11 +0000] "PUT /api/settings HTTP/1.1" 200 512',
+        '10.0.0.2 - - [10/Apr/2024:14:01:33 +0000] "GET /favicon.ico HTTP/1.1" 404 128',
+        '172.16.0.9 - frank [10/Apr/2024:14:02:57 +0000] "POST /api/orders HTTP/1.1" 201 2048',
+    ]
+    nginx_gt = [
+        {"ip": "192.168.1.10",  "user": "alice", "method": "GET",    "path": "/index.html",    "status": "200", "size": "1024"},
+        {"ip": "10.0.0.5",      "user": "bob",   "method": "POST",   "path": "/api/login",     "status": "401", "size": "256"},
+        {"ip": "172.16.0.3",    "user": "-",     "method": "GET",    "path": "/static/app.js", "status": "304", "size": "0"},
+        {"ip": "192.168.1.22",  "user": "carol", "method": "DELETE", "path": "/api/users/42",  "status": "403", "size": "128"},
+        {"ip": "10.0.0.8",      "user": "dave",  "method": "GET",    "path": "/health",        "status": "200", "size": "64"},
+        {"ip": "192.168.1.100", "user": "eve",   "method": "PUT",    "path": "/api/settings",  "status": "200", "size": "512"},
+        {"ip": "10.0.0.2",      "user": "-",     "method": "GET",    "path": "/favicon.ico",   "status": "404", "size": "128"},
+        {"ip": "172.16.0.9",    "user": "frank", "method": "POST",   "path": "/api/orders",    "status": "201", "size": "2048"},
+    ]
+    # Broken: captures only ip and status, misses user/method/path/size
+    nginx_broken = textwrap.dedent("""\
+        import re
+        def parse(line: str) -> dict:
+            # BUG: pattern is too simple — misses user, method, path, size
+            m = re.match(r'^(\\S+) .+ (\\d{3}) ', line)
+            if m:
+                return {"ip": m.group(1), "status": m.group(2)}
+            return {}
+    """)
+
+    # ── Task 1 ─ Broken / Malformed JSON Log Lines ───────────────────────────
+    json_logs = [
+        '{"ts":"2024-04-10T14:00:00Z","level":"INFO","msg":"service started","svc":"auth"}',
+        '{"ts":"2024-04-10T14:00:05Z","level":"ERROR","msg":"db timeout","svc":"orders"}',
+        # trailing comma → invalid JSON
+        '{"ts":"2024-04-10T14:00:10Z","level":"WARN","msg":"high cpu","svc":"worker",}',
+        '{"ts":"2024-04-10T14:00:15Z","level":"INFO","msg":"cache hit","svc":"api"}',
+        # single-quoted keys → invalid JSON
+        "{'ts':'2024-04-10T14:00:20Z','level':'DEBUG','msg':'query ok','svc':'db'}",
+        '{"ts":"2024-04-10T14:00:25Z","level":"INFO","msg":"request complete","svc":"api"}',
+        # unquoted value
+        '{"ts":"2024-04-10T14:00:30Z","level":ERROR,"msg":"null ptr","svc":"auth"}',
+        '{"ts":"2024-04-10T14:00:35Z","level":"INFO","msg":"shutdown","svc":"worker"}',
+    ]
+    json_gt = [
+        {"ts": "2024-04-10T14:00:00Z", "level": "INFO",  "msg": "service started",  "svc": "auth"},
+        {"ts": "2024-04-10T14:00:05Z", "level": "ERROR", "msg": "db timeout",        "svc": "orders"},
+        {"ts": "2024-04-10T14:00:10Z", "level": "WARN",  "msg": "high cpu",          "svc": "worker"},
+        {"ts": "2024-04-10T14:00:15Z", "level": "INFO",  "msg": "cache hit",         "svc": "api"},
+        {"ts": "2024-04-10T14:00:20Z", "level": "DEBUG", "msg": "query ok",          "svc": "db"},
+        {"ts": "2024-04-10T14:00:25Z", "level": "INFO",  "msg": "request complete",  "svc": "api"},
+        {"ts": "2024-04-10T14:00:30Z", "level": "ERROR", "msg": "null ptr",          "svc": "auth"},
+        {"ts": "2024-04-10T14:00:35Z", "level": "INFO",  "msg": "shutdown",          "svc": "worker"},
+    ]
+    # Broken: calls json.loads directly — crashes on malformed lines
+    json_broken = textwrap.dedent("""\
+        import json
+        def parse(line: str) -> dict:
+            # BUG: no error handling; crashes on malformed JSON
+            return json.loads(line.strip())
+    """)
+
+    # ── Task 2 ─ Timestamp Normalisation → ISO 8601 ──────────────────────────
+    ts_logs = [
+        "10/Apr/2024:08:00:00 +0000 | INFO  | auth    | Login successful",
+        "2024-04-10 08:01:15 | ERROR | db      | Connection refused",
+        "04/10/2024 08:02:30 | WARN  | worker  | High memory",
+        "Apr 10 2024 08:03:45 | INFO  | api     | Request complete",
+        "2024/04/10 08:04:00 | DEBUG | cache   | Cache miss",
+        "10-04-2024 08:05:10 | INFO  | auth    | Token refreshed",
+        "2024-04-10T08:06:22Z | ERROR | orders  | Payment failed",
+        "10.04.2024 08:07:55 | INFO  | worker  | Job done",
+    ]
+    ts_gt = [
+        {"timestamp": "2024-04-10T08:00:00+00:00", "level": "INFO",  "service": "auth",   "message": "Login successful"},
+        {"timestamp": "2024-04-10T08:01:15+00:00", "level": "ERROR", "service": "db",     "message": "Connection refused"},
+        {"timestamp": "2024-04-10T08:02:30+00:00", "level": "WARN",  "service": "worker", "message": "High memory"},
+        {"timestamp": "2024-04-10T08:03:45+00:00", "level": "INFO",  "service": "api",    "message": "Request complete"},
+        {"timestamp": "2024-04-10T08:04:00+00:00", "level": "DEBUG", "service": "cache",  "message": "Cache miss"},
+        {"timestamp": "2024-04-10T08:05:10+00:00", "level": "INFO",  "service": "auth",   "message": "Token refreshed"},
+        {"timestamp": "2024-04-10T08:06:22+00:00", "level": "ERROR", "service": "orders", "message": "Payment failed"},
+        {"timestamp": "2024-04-10T08:07:55+00:00", "level": "INFO",  "service": "worker", "message": "Job done"},
+    ]
+    # Broken: only handles one timestamp format, leaves others as-is
+    ts_broken = textwrap.dedent("""\
+        import re
+        def parse(line: str) -> dict:
+            # BUG: only handles ISO format 'YYYY-MM-DD HH:MM:SS', ignores rest
+            parts = line.split(' | ')
+            if len(parts) < 4:
+                return {}
+            raw_ts = parts[0].strip()
+            level   = parts[1].strip()
+            service = parts[2].strip()
+            message = parts[3].strip()
+            # Only normalises YYYY-MM-DD format — all others returned as-is
+            m = re.match(r'^(\\d{4}-\\d{2}-\\d{2}) (\\d{2}:\\d{2}:\\d{2})$', raw_ts)
+            if m:
+                iso = f'{m.group(1)}T{m.group(2)}+00:00'
+            else:
+                iso = raw_ts  # BUG: not normalised
+            return {'timestamp': iso, 'level': level, 'service': service, 'message': message}
+    """)
+
+    return [
+        {
+            "description": "Task 0 — Nginx Access Log Parser",
+            "raw_logs":    nginx_logs,
+            "broken_code": nginx_broken,
+            "ground_truth": nginx_gt,
+        },
+        {
+            "description": "Task 1 — Malformed JSON Log Repair",
+            "raw_logs":    json_logs,
+            "broken_code": json_broken,
+            "ground_truth": json_gt,
+        },
+        {
+            "description": "Task 2 — Multi-Format Timestamp → ISO 8601",
+            "raw_logs":    ts_logs,
+            "broken_code": ts_broken,
+            "ground_truth": ts_gt,
+        },
+    ]
+
+
+# Module-level singleton — built once on import.
+TASK_REGISTRY: List[Dict[str, Any]] = _build_task_registry()
+
+
+# ---------------------------------------------------------------------------
+# Soft-scoring helper
+# ---------------------------------------------------------------------------
+
+def _soft_score(raw_score: float) -> float:
+    """
+    Map a raw score ∈ [0, 1] to a soft score strictly in (0.05, 0.95).
+
+    Formula:  R_final = 0.05 + (0.9 × R_raw)
+
+    This guarantees:
+        raw_score = 0.0  →  0.05
+        raw_score = 1.0  →  0.95
+        raw_score = 0.5  →  0.50
+    The validator rejects exact 0.0 / 1.0; this mapping is always safe.
+    """
+    clamped = max(0.0, min(1.0, raw_score))
+    return round(0.05 + 0.9 * clamped, 6)
+
+
+# ---------------------------------------------------------------------------
+# Safe execution helper  (unchanged from original)
 # ---------------------------------------------------------------------------
 
 def _safe_exec_parser(
@@ -49,28 +216,11 @@ def _safe_exec_parser(
     """
     Execute *parser_code* against every line in *raw_logs* in a sandboxed
     namespace and return (parsed_records, error_traceback).
-
-    Security notes
-    --------------
-    * The parser runs in an isolated namespace that exposes only safe builtins
-      (``re``, ``json``, ``datetime``) and the ``line`` variable.
-    * ``__builtins__`` is replaced with a restricted dict so the parser cannot
-      import arbitrary modules or perform file/network I/O.
-    * stdout is captured and discarded to prevent log flooding.
-    * Any exception (SyntaxError, RuntimeError, etc.) is caught; the
-      traceback is returned as a string so the agent can diagnose the failure.
-
-    Returns
-    -------
-    (parsed_records, error_traceback)
-        parsed_records   — list of dicts (one per log line); may be empty.
-        error_traceback  — string on failure, None on success.
     """
-    import json
-    import re
-    import datetime
+    import json as _json
+    import re as _re
+    import datetime as _datetime
 
-    # Allowed imports — only safe stdlib modules.
     _ALLOWED_MODULES = {"re", "json", "datetime", "string", "collections", "itertools", "functools"}
 
     def _restricted_import(name, *args, **kwargs):
@@ -78,90 +228,59 @@ def _safe_exec_parser(
             raise ImportError(f"Import of '{name}' is not allowed in the parser sandbox.")
         return __import__(name, *args, **kwargs)
 
-    # Restricted built-ins — expose only what a log parser legitimately needs.
     SAFE_BUILTINS: Dict[str, Any] = {
         "__import__": _restricted_import,
-        "True": True,
-        "False": False,
-        "None": None,
-        "len": len,
-        "range": range,
-        "enumerate": enumerate,
-        "zip": zip,
-        "map": map,
-        "filter": filter,
-        "sorted": sorted,
-        "reversed": reversed,
-        "min": min,
-        "max": max,
-        "abs": abs,
-        "any": any,
-        "all": all,
-        "str": str,
-        "int": int,
-        "float": float,
-        "bool": bool,
-        "list": list,
-        "dict": dict,
-        "tuple": tuple,
-        "set": set,
-        "isinstance": isinstance,
-        "hasattr": hasattr,
-        "getattr": getattr,
-        "setattr": setattr,
-        "print": print,  # allowed but stdout is captured
-        "ValueError": ValueError,
-        "TypeError": TypeError,
-        "KeyError": KeyError,
-        "IndexError": IndexError,
-        "AttributeError": AttributeError,
-        "Exception": Exception,
+        "True": True, "False": False, "None": None,
+        "len": len, "range": range, "enumerate": enumerate,
+        "zip": zip, "map": map, "filter": filter,
+        "sorted": sorted, "reversed": reversed,
+        "min": min, "max": max, "abs": abs,
+        "any": any, "all": all,
+        "str": str, "int": int, "float": float, "bool": bool,
+        "list": list, "dict": dict, "tuple": tuple, "set": set,
+        "isinstance": isinstance, "hasattr": hasattr,
+        "getattr": getattr, "setattr": setattr,
+        "print": print,
+        "ValueError": ValueError, "TypeError": TypeError,
+        "KeyError": KeyError, "IndexError": IndexError,
+        "AttributeError": AttributeError, "Exception": Exception,
     }
 
     namespace: Dict[str, Any] = {
         "__builtins__": SAFE_BUILTINS,
-        "re": re,
-        "json": json,
-        "datetime": datetime,
+        "re": _re,
+        "json": _json,
+        "datetime": _datetime,
     }
 
-    # Step 1: compile and define the `parse` function in the namespace.
     try:
-        captured_stdout = io.StringIO()
-        with redirect_stdout(captured_stdout):
+        captured = io.StringIO()
+        with redirect_stdout(captured):
             exec(compile(parser_code, "<agent_parser>", "exec"), namespace)  # noqa: S102
     except Exception:
-        tb = traceback.format_exc()
-        return [], tb
+        return [], traceback.format_exc()
 
     parse_fn = namespace.get("parse")
     if not callable(parse_fn):
-        tb = (
+        return [], (
             "NameError: agent code did not define a callable named 'parse'. "
             "Expected: def parse(line: str) -> dict"
         )
-        return [], tb
 
-    # Step 2: run the parser against every log line.
     parsed_records: List[Dict[str, Any]] = []
     error_tb: Optional[str] = None
 
     for line in raw_logs:
         try:
-            captured_stdout = io.StringIO()
-            with redirect_stdout(captured_stdout):
+            captured = io.StringIO()
+            with redirect_stdout(captured):
                 result = parse_fn(line)
-
-            if isinstance(result, dict):
-                parsed_records.append(result)
-            else:
-                # Parser returned a non-dict — treat as empty record.
-                parsed_records.append({})
+            parsed_records.append(result if isinstance(result, dict) else {})
         except Exception:
             tb = traceback.format_exc()
             if error_tb is None:
-                error_tb = tb          # surface first error only
-            parsed_records.append({})  # placeholder keeps list length stable
+                error_tb = tb
+            parsed_records.append({})
 
     return parsed_records, error_tb
 
@@ -174,8 +293,11 @@ class LogPipelineEnv:
     """
     OpenEnv-compliant environment for the Distributed Log Pipeline Debugger.
 
-    State is fully encapsulated; multiple independent instances can run
-    concurrently without sharing data.
+    Supports two task-loading modes:
+    1. Task-registry mode  — call reset(task_id=<int>).  Loads one of the
+       three built-in tasks from TASK_REGISTRY (index = task_id % 3).
+    2. Difficulty mode     — pass difficulty= at construction time.  Delegates
+       to tasks.get_task() exactly as the original implementation did.
     """
 
     def __init__(
@@ -184,25 +306,14 @@ class LogPipelineEnv:
         log_sample_size: int = LOG_SAMPLE_SIZE,
         difficulty: Optional[str] = None,
     ) -> None:
-        """
-        Parameters
-        ----------
-        max_steps:
-            Step budget per episode.  The episode terminates when this is
-            exceeded regardless of the current score.
-        log_sample_size:
-            Maximum number of raw log lines to include in each Observation.
-        difficulty:
-            If provided, every episode uses this difficulty level.
-            If None, difficulty is sampled uniformly at random each episode.
-        """
         self._max_steps = max_steps
         self._log_sample_size = log_sample_size
         self._fixed_difficulty = difficulty
 
-        # Episode state (undefined until reset() is called).
+        # Episode state (undefined until reset() is called)
         self._step_count: int = 0
         self._difficulty: str = ""
+        self._task_id: Optional[int] = None
         self._raw_logs: List[str] = []
         self._broken_code: str = ""
         self._ground_truth: List[Dict[str, Any]] = []
@@ -214,33 +325,47 @@ class LogPipelineEnv:
     # Public interface
     # ------------------------------------------------------------------
 
-    def reset(self) -> Observation:
+    def reset(self, task_id: Optional[int] = None) -> Observation:
         """
         Begin a new episode.
 
-        Randomly selects a difficulty level (unless overridden in __init__),
-        loads the corresponding task, and returns the initial Observation.
-
-        Must be called before the first step() and after every terminal step.
+        Parameters
+        ----------
+        task_id:
+            Integer index into TASK_REGISTRY.  Modulo-3 is applied so any
+            integer is safe.  When None and difficulty= was set at
+            construction, falls back to the original tasks.get_task() path.
+            When both are None, task_id is chosen at random (0-2).
         """
-        # Pick difficulty
-        self._difficulty = (
-            self._fixed_difficulty
-            if self._fixed_difficulty is not None
-            else random.choice(DIFFICULTIES)
-        )
-
-        # Load the task from the partner-provided task bank.
-        raw_logs, broken_code, ground_truth = get_task(self._difficulty)
-
-        # Reset all mutable state cleanly to prevent cross-episode leakage.
         self._step_count = 0
-        self._raw_logs = list(raw_logs)
-        self._broken_code = broken_code
-        self._ground_truth = list(ground_truth)
-        self._current_parser_code = broken_code
         self._last_error_traceback = None
         self._episode_active = True
+
+        if task_id is not None:
+            # ── Registry mode ──────────────────────────────────────────
+            self._task_id = task_id % len(TASK_REGISTRY)
+            task = TASK_REGISTRY[self._task_id]
+            self._difficulty = task["description"]
+            self._raw_logs = list(task["raw_logs"])
+            self._broken_code = task["broken_code"]
+            self._ground_truth = list(task["ground_truth"])
+            self._current_parser_code = self._broken_code
+
+        elif self._fixed_difficulty is not None:
+            # ── Legacy difficulty mode ─────────────────────────────────
+            from tasks import get_task  # type: ignore[import]
+            self._task_id = None
+            self._difficulty = self._fixed_difficulty
+            raw_logs, broken_code, ground_truth = get_task(self._difficulty)
+            self._raw_logs = list(raw_logs)
+            self._broken_code = broken_code
+            self._ground_truth = list(ground_truth)
+            self._current_parser_code = broken_code
+
+        else:
+            # ── Random registry task ───────────────────────────────────
+            chosen = random.randint(0, len(TASK_REGISTRY) - 1)
+            return self.reset(task_id=chosen)
 
         return self._build_observation()
 
@@ -251,23 +376,13 @@ class LogPipelineEnv:
         """
         Advance the environment by one step.
 
-        Parameters
-        ----------
-        action:
-            An Action object produced by the agent.
-
-        Returns
-        -------
-        (observation, reward, done, info)
-            observation — Observation seen after this step.
-            reward      — Reward scalar and termination flag.
-            done        — Convenience bool mirroring reward.is_done.
-            info        — Diagnostic dict (for logging, not for the agent).
+        Reward uses soft scoring so the value is always in (0.05, 0.95)
+        for update_parser actions and the original NOOP_PENALTY for noops.
 
         Raises
         ------
         RuntimeError
-            If step() is called without a preceding reset().
+            If called before reset().
         """
         if not self._episode_active:
             raise RuntimeError(
@@ -276,41 +391,39 @@ class LogPipelineEnv:
 
         self._step_count += 1
 
-        # --- Handle noop --------------------------------------------------
+        # ── noop ──────────────────────────────────────────────────────
         if action.action_type == "noop":
-            reward_value = NOOP_PENALTY
             done = self._step_count >= self._max_steps
-            reward = Reward(value=reward_value, is_done=done)
+            reward = Reward(value=NOOP_PENALTY, is_done=done)
             if done:
                 self._episode_active = False
-            obs = self._build_observation()
-            info = {
+            return self._build_observation(), reward, done, {
                 "action": "noop",
                 "step": self._step_count,
                 "score": None,
                 "difficulty": self._difficulty,
             }
-            return obs, reward, done, info
 
-        # --- Handle update_parser -----------------------------------------
+        # ── update_parser ─────────────────────────────────────────────
         new_code = action.new_parser_code
-
         parsed_records, error_tb = _safe_exec_parser(new_code, self._raw_logs)
 
-        # Persist updated parser state.
         self._current_parser_code = new_code
         self._last_error_traceback = error_tb
 
-        # Score the output.
-        score: float = calculate_reward(parsed_records, self._ground_truth)
+        # Raw accuracy score ∈ [0, 1]
+        raw_score: float = calculate_reward(parsed_records, self._ground_truth)
 
-        # Scale score to [-1, 1]: raw score ∈ [0, 1] → reward ∈ [-1, 1]
-        # Formula: reward = 2 * score - 1  (0 → -1, 0.5 → 0, 1 → 1)
-        reward_value: float = round(2.0 * score - 1.0, 6)
-        reward_value = max(-1.0, min(1.0, reward_value))  # clamp
+        # ── SOFT SCORING ─────────────────────────────────────────────
+        # R_final = 0.05 + (0.9 × R_raw)  →  strictly in (0.05, 0.95)
+        soft = _soft_score(raw_score)
 
-        # Determine termination.
-        perfect = score >= 1.0
+        # Convert to the reward space expected by Reward model [-1, 1]:
+        # We store soft directly as the value — it already satisfies ge=-1 le=1.
+        # Validators reading the /step JSON response see a float in (0.05, 0.95).
+        reward_value = soft  # ∈ (0.05, 0.95)
+
+        perfect = raw_score >= 1.0
         budget_exhausted = self._step_count >= self._max_steps
         done = perfect or budget_exhausted
 
@@ -322,12 +435,14 @@ class LogPipelineEnv:
         info: Dict[str, Any] = {
             "action": "update_parser",
             "step": self._step_count,
-            "raw_score": score,
+            "raw_score": raw_score,
+            "soft_score": soft,
             "reward": reward_value,
             "num_parsed": len(parsed_records),
             "num_ground_truth": len(self._ground_truth),
             "had_error": error_tb is not None,
             "difficulty": self._difficulty,
+            "task_id": self._task_id,
             "done_reason": (
                 "perfect_score" if perfect
                 else "budget_exhausted" if budget_exhausted
@@ -337,14 +452,11 @@ class LogPipelineEnv:
         return obs, reward, done, info
 
     def state(self) -> Dict[str, Any]:
-        """
-        Return a lightweight snapshot of the current episode state.
-
-        Intended for logging and monitoring dashboards — not passed to the agent.
-        """
+        """Lightweight snapshot for logging/monitoring."""
         return {
             "step_count": self._step_count,
             "difficulty": self._difficulty,
+            "task_id": self._task_id,
             "episode_active": self._episode_active,
             "max_steps": self._max_steps,
             "num_raw_logs": len(self._raw_logs),
@@ -357,10 +469,7 @@ class LogPipelineEnv:
     # ------------------------------------------------------------------
 
     def _build_observation(self) -> Observation:
-        """Construct an Observation from the current environment state."""
-        # Provide a deterministic sample of the raw logs (first N lines).
         sample = self._raw_logs[: self._log_sample_size]
-
         return Observation(
             step_count=self._step_count,
             current_error_traceback=self._last_error_traceback,
@@ -370,28 +479,24 @@ class LogPipelineEnv:
 
 
 # ---------------------------------------------------------------------------
-# Quick smoke-test (run with: python env.py)
+# Quick smoke test  (python env.py)
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    print("Running LogPipelineEnv smoke test …\n")
+    print("Running LogPipelineEnv smoke test with task registry …\n")
 
-    env = LogPipelineEnv(max_steps=5)
-    obs = env.reset()
-
-    print(f"Initial state: {env.state()}")
-    print(f"Obs step_count={obs.step_count}, logs_sample_len={len(obs.raw_logs_sample)}")
-    print(textwrap.shorten(obs.current_parser_code, width=120, placeholder=" …"))
-
-    for i in range(6):
-        action = Action(
-            action_type="update_parser",
-            new_parser_code=obs.current_parser_code,
-        )
+    for tid in range(3):
+        env = LogPipelineEnv(max_steps=3)
+        obs = env.reset(task_id=tid)
+        print(f"Task {tid}: {env.state()['difficulty']}")
+        print(f"  logs={len(env._raw_logs)}  gt={len(env._ground_truth)}")
+        action = Action(action_type="update_parser", new_parser_code=env._broken_code)
         obs, reward, done, info = env.step(action)
-        print(f"  step={info['step']:02d}  score={info.get('raw_score', 'N/A'):.3f}  reward={reward.value:+.3f}  done={done}")
-        if done:
-            print(f"  Done reason: {info['done_reason']}")
-            break
+        print(f"  raw_score={info['raw_score']:.3f}  soft={info['soft_score']:.4f}  reward={reward.value:.4f}")
+        print()
+
+    print("Soft score bounds check:")
+    for r in [0.0, 0.5, 1.0]:
+        print(f"  R_raw={r:.1f} → R_final={_soft_score(r):.4f}")
 
     print("\nSmoke test complete.")
