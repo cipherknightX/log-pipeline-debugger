@@ -199,10 +199,14 @@ def _soft_score(raw_score: float) -> float:
         raw_score = 0.0  →  0.05
         raw_score = 1.0  →  0.95
         raw_score = 0.5  →  0.50
-    The validator rejects exact 0.0 / 1.0; this mapping is always safe.
+    
+    Strictly within (0, 1) — never exactly 0.0 or 1.0.
     """
     clamped = max(0.0, min(1.0, raw_score))
-    return round(0.05 + 0.9 * clamped, 6)
+    soft_score = 0.05 + 0.9 * clamped
+    # Ensure we never return exactly 0.0 or 1.0
+    soft_score = max(0.05, min(0.95, soft_score))
+    return round(soft_score, 6)
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +398,9 @@ class LogPipelineEnv:
         # ── noop ──────────────────────────────────────────────────────
         if action.action_type == "noop":
             done = self._step_count >= self._max_steps
-            reward = Reward(value=NOOP_PENALTY, is_done=done)
+            # Apply soft scoring to NOOP penalty to ensure it's strictly in (0.05, 0.95)
+            noop_soft = _soft_score(NOOP_PENALTY)
+            reward = Reward(value=noop_soft, is_done=done)
             if done:
                 self._episode_active = False
             return self._build_observation(), reward, done, {

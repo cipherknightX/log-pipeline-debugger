@@ -80,10 +80,13 @@ def calculate_reward(
     Returns
     -------
     float
-        A score in the closed interval [0.0, 1.0].
+        A raw score in the closed interval [0.0, 1.0].
         • 0.0 — no correct records, empty output, or malformed input.
         • 1.0 — every record matches the ground truth perfectly.
         • (0.0, 1.0) — proportional partial credit.
+        
+        Note: The environment applies soft scoring (0.05 + 0.9 * score)
+        to ensure final rewards are strictly within (0.05, 0.95).
 
     Examples
     --------

@@ -393,9 +393,9 @@ def run_agent(
         print(f"{'='*60}\n")
 
     # OpenEnv: log episode end
-    # Apply soft mapping so score is strictly in (0.05, 0.95) — never 0.0 or 1.0
-    raw_clamped = max(0.0, min(1.0, final_reward))
-    final_score = round(0.05 + 0.9 * raw_clamped, 6)
+    # final_reward is already soft-mapped by env.step() to (0.05, 0.95)
+    # No need to re-map; just use it directly
+    final_score = round(final_reward, 6) if final_reward >= 0 else 0.05
     log_end(
         success=final_score >= 0.95,
         steps=total_steps,
