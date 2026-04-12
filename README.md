@@ -32,7 +32,7 @@ The agent interacts using a simple JSON-based action:
 * action_type: Either update_parser or noop.
 * new_parser_code: The full Python source for a corrected parse(line: str) -> dict function.
 
-### Reward Function (0.0 - 1.0)
+### Reward Function (0 - 1)
 
 The environment provides a continuous reward signal:
 

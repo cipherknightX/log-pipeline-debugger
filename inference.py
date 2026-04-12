@@ -394,8 +394,10 @@ def run_agent(
 
     # OpenEnv: log episode end
     # final_reward is already soft-mapped by env.step() to (0.05, 0.95)
-    # No need to re-map; just use it directly
+    # If no steps were taken (e.g., LLM error), default to minimum soft score
     final_score = round(final_reward, 6) if final_reward >= 0 else 0.05
+    # Extra safety: ensure score is strictly within (0, 1)
+    final_score = max(0.05, min(0.95, final_score))
     log_end(
         success=final_score >= 0.95,
         steps=total_steps,

@@ -202,8 +202,8 @@ def step(body: StepRequest) -> StepResponse:
         step=info["step"],
         action=info["action"],
         # ── The reward is already soft-scored by the env ────────────────
-        # For noop: NOOP_PENALTY (-0.05) is outside (0, 1); clamp to 0.05
-        # so the HTTP response always satisfies the validator.
+        # env.step() ensures rewards are in (0.05, 0.95) for both parser updates and noop actions.
+        # Extra clamping here as a defensive measure to guarantee HTTP response is always valid.
         reward=max(0.05, min(0.95, float(reward.value))),
         raw_score=info.get("raw_score"),
         soft_score=info.get("soft_score"),
