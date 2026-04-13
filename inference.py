@@ -397,7 +397,8 @@ def run_agent(
     # If no steps were taken (e.g., LLM error), default to minimum soft score
     final_score = round(final_reward, 6) if final_reward >= 0 else 0.05
     # Extra safety: ensure score is strictly within (0, 1)
-    final_score = max(0.05, min(0.95, final_score))
+    # Use slightly more conservative bounds to avoid floating point edge cases
+    final_score = max(0.050001, min(0.949999, final_score))
     log_end(
         success=final_score >= 0.95,
         steps=total_steps,

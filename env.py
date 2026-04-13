@@ -205,7 +205,7 @@ def _soft_score(raw_score: float) -> float:
     clamped = max(0.0, min(1.0, raw_score))
     soft_score = 0.05 + 0.9 * clamped
     # Ensure we never return exactly 0.0 or 1.0
-    soft_score = max(0.05, min(0.95, soft_score))
+    soft_score = max(0.050001, min(0.949999, soft_score))
     return round(soft_score, 6)
 
 
